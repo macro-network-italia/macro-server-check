@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.0.5 — 2026-12-28 — Public release candidate
+
+- Integrated the internal 2.0.4 IPv4 Fail2ban checks with configurable chains.
+  Added four self-test cases for linked, pending and missing states. Query
+  failures and invalid counters remain unverified.
+- Added SSH descriptions for resets, remote closes, invalid banners and
+  invalid protocol identifiers. Unrecognized SSH errors require local review.
+  Journal errors retain WARNING severity.
+- Preserved default preview, optional network probes, host and recipient
+  checks, state protection, locking and the en_US.UTF-8 mail default.
+- Production observation ended on 28 December. The public candidate was
+  tested separately with Bash syntax, self-test and synthetic inputs.
+  Linux integration and mail delivery remain pending.
+
 ## 2.0.3-public.2 — 2026-12-18 — Reviewed mail revision
 
 - Restored default mail locale to en_US.UTF-8, as in the validated production reference.

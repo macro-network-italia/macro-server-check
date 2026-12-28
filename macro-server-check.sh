@@ -1,12 +1,12 @@
 #!/bin/bash
 
 # Macro Network - Server Check CWP
-# Version 2.0.3-public.2
+# Version 2.0.5
 # Author: Angelo Perna - Macro Network
 # Copyright (c) 2026 Macro Network
 # AI-assisted development: Sara (OpenAI ChatGPT)
 # SPDX-License-Identifier: MIT
-# Public preparation candidate; not the production script
+# Public release candidate; configuration is provided by the administrator
 # Monitoring only - No automatic repairs
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -14,7 +14,7 @@ export LC_ALL=C
 umask 077
 set -o pipefail
 
-VERSION="2.0.3-public.2"
+VERSION="2.0.5"
 RECIPIENT="${MSC_RECIPIENT:-}"
 EXPECT_HOST="${MSC_EXPECT_HOST:-}"
 REPORT_TZ="${MSC_REPORT_TZ:-UTC}"
@@ -71,7 +71,22 @@ threshold() {
     fi
 }
 
+f2b_link_state() {
+    if [[ "$1" == yes && "$2" == yes ]]; then
+        echo linked
+    elif [[ "$1" == no && "$2" == no && "$3" == 0 && "$4" == 0 ]]; then
+        echo pending
+    else
+        echo missing
+    fi
+}
+
 if [[ "$MODE" == "--selftest" ]]; then
+    [[ "$(f2b_link_state yes yes 1 1)" == linked ]] || exit 1
+    [[ "$(f2b_link_state no no 0 0)" == pending ]] || exit 1
+    [[ "$(f2b_link_state yes no 0 0)" == missing ]] || exit 1
+    [[ "$(f2b_link_state no no 0 1)" == missing ]] || exit 1
+
     threshold "Test normal" 40 80 90
     [[ "$LEVEL" -eq 0 ]] || exit 1
     threshold "Test warning" 80 80 90
@@ -221,19 +236,48 @@ else
     unknown "Fail2ban status"
 fi
 
-if input_rules=$(iptables -S INPUT 2>/dev/null); then
+if input_rules=$(iptables -S 2>/dev/null); then
     if [[ -z "${MSC_F2B_CHAINS:-}" ]]; then
         unknown "Expected Fail2ban IPv4 chains are not configured"
     fi
     for chain in ${MSC_F2B_CHAINS:-}; do
-        if iptables -S "$chain" >/dev/null 2>&1 &&
-           grep -Eq -- "-j $chain( |$)" <<< "$input_rules"; then
-            add "✅ $chain linked to INPUT"
-            record "$chain" linked
-        else
-            warning "$chain missing or not linked"
-            record "$chain" missing
+        jail="${chain#f2b-}"
+
+        if ! jail_status=$(fail2ban-client status "$jail" 2>/dev/null); then
+            unknown "$jail status"
+            continue
         fi
+
+        banned=$(sed -nE 's/.*Currently banned:[[:space:]]*([0-9]+)[[:space:]]*$/\1/p' <<< "$jail_status")
+        total=$(sed -nE 's/.*Total banned:[[:space:]]*([0-9]+)[[:space:]]*$/\1/p' <<< "$jail_status")
+
+        if [[ ! "$banned" =~ ^[0-9]+$ || ! "$total" =~ ^[0-9]+$ ]]; then
+            unknown "$jail ban counters"
+            continue
+        fi
+
+        present=no
+        linked=no
+
+        grep -Fxq -- "-N $chain" <<< "$input_rules" && present=yes
+        awk -v target="$chain" '$1 == "-A" && $2 == "INPUT" {
+            for (i = 3; i < NF; i++) if ($i == "-j" && $(i+1) == target) found = 1
+        } END { exit !found }' <<< "$input_rules" && linked=yes
+
+        case "$(f2b_link_state "$present" "$linked" "$banned" "$total")" in
+            linked)
+                add "✅ $chain linked to INPUT"
+                record "$chain" linked
+                ;;
+            pending)
+                add "ℹ️ $chain not initialized yet - no bans recorded"
+                record "$chain" pending
+                ;;
+            missing)
+                warning "$chain missing or not linked"
+                record "$chain" missing
+                ;;
+        esac
     done
 else
     unknown "Fail2ban IPv4 links"
@@ -522,10 +566,32 @@ for event in events:
     unit = "".join(c for c in str(unit) if c.isalnum() or c in "._-@")[:100]
     message = event.get("MESSAGE", "")
 
-    if isinstance(message, str) and "kex_exchange_identification: Connection closed by remote host" in message:
-        description = "SSH negotiation: connection closed by remote host"
-    else:
-        description = "Message withheld - inspect local journal"
+    is_ssh = (
+        event.get("SYSLOG_IDENTIFIER") == "sshd"
+        or event.get("_COMM") == "sshd"
+    )
+
+    description = "Message withheld - inspect local journal"
+
+    if is_ssh:
+        description = "Unclassified SSH error - inspect local journal"
+
+        if isinstance(message, str):
+            patterns = (
+                ("kex_exchange_identification: read: Connection reset by peer",
+                 "SSH negotiation: connection reset by peer"),
+                ("kex_exchange_identification: Connection closed by remote host",
+                 "SSH negotiation: connection closed by remote host"),
+                ("kex_exchange_identification: banner line contains invalid characters",
+                 "SSH negotiation: invalid banner characters"),
+                ("kex_exchange_identification: client sent invalid protocol identifier",
+                 "SSH negotiation: invalid protocol identifier"),
+            )
+
+            for pattern, label in patterns:
+                if pattern in message:
+                    description = label
+                    break
 
     print("{} UTC | {} | {}".format(
         date.strftime("%Y-%m-%d %H:%M:%S"),
